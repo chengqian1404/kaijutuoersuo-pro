@@ -2,4 +2,6 @@ pyautogui
 pygetwindow
 opencv-python
 numpy
+matplotlib
 pillow
+pyobjc-framework-Quartz; platform_system == "Darwin"

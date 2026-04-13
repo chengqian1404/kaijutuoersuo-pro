@@ -6,6 +6,9 @@ import cv2
 import pickle
 import sys
 import time
+import threading
+import ctypes
+from ctypes import wintypes
 from collections import Counter
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
@@ -293,6 +296,33 @@ class eliminater:
         self.terminate = False
         self.action_mode_active = False
         self.last_mouse_position_set_by_script = None 
+        self.greedy_rect_modes = {
+            1: 'fewest_horiz',
+            2: 'fewest_vert',
+            3: 'fewest_area',
+        }
+        # 只前瞻少量高价值首步，兼顾速度与收益。
+        self.lookahead_top_k = 2
+        self.beam_width = 2
+        self.beam_root_top_k = 2
+        self.beam_child_top_k = 1
+        self.beam_depth_limit = 3
+        self.beam_trigger_score = 130
+        self.record_fps = 12
+        self.record_writer = None
+        self.record_thread = None
+        self.recording = False
+        self.record_path = None
+        self.background_capture_flags = 3
+        # 以下旧策略在离线消融中几乎没有边际贡献，因此不再纳入常规评估：
+        # [0,1] 只做矩形-x, [0,2] 只做矩形-y, [3,1] 先矩形再对子。
+        self.evaluation_strategies = [
+            ([1,2], '策略4'),
+            ([2,1], '策略5'),
+            ([2,2], '策略6'),
+            ([4,1], '策略8(高效综合)'),
+            ([6,1], '策略9(前瞻搜索)'),
+        ]
     
     def _check_user_mouse_interrupt(self):
         if self.terminate or not self.action_mode_active:
@@ -316,6 +346,7 @@ class eliminater:
     def find_win_window(self):
         import pygetwindow as gw
         window = gw.getWindowsWithTitle("开局托儿所")[0]
+        self.window = window
         anchor = (window.left, window.top)
         return anchor, window.width, window.height
 
@@ -499,9 +530,13 @@ class eliminater:
     def capture_window(self, record=False):
         try:
             time.sleep(1)
-            screenshot = pyautogui.screenshot(region=(self.anchor[0], self.anchor[1],
-                                                      self.owidth, self.oheight))
-            screen = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
+            screen = None
+            if sys.platform[:3] == 'win':
+                screen = self.capture_win_window_background()
+            if screen is None:
+                screenshot = pyautogui.screenshot(region=(self.anchor[0], self.anchor[1],
+                                                          self.owidth, self.oheight))
+                screen = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
             self.screenshot = cv2.resize(screen, (self.width,self.height))
             if record:
                 cv2.imwrite(f'result_{int(time.time())}.png', screen)
@@ -512,6 +547,156 @@ class eliminater:
         except IndexError:
             print("窗口未找到, 请确保窗口未被遮挡")
             return None
+
+    def capture_win_window_background(self):
+        try:
+            import pygetwindow as gw
+            target_windows = gw.getWindowsWithTitle("开局托儿所")
+            if not target_windows:
+                return None
+            window = target_windows[0]
+            self.window = window
+            if window.isMinimized:
+                return None
+
+            user32 = ctypes.windll.user32
+            gdi32 = ctypes.windll.gdi32
+
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", wintypes.LONG),
+                    ("top", wintypes.LONG),
+                    ("right", wintypes.LONG),
+                    ("bottom", wintypes.LONG),
+                ]
+
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", wintypes.DWORD),
+                    ("biWidth", wintypes.LONG),
+                    ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", wintypes.LONG),
+                    ("biYPelsPerMeter", wintypes.LONG),
+                    ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD),
+                ]
+
+            class BITMAPINFO(ctypes.Structure):
+                _fields_ = [
+                    ("bmiHeader", BITMAPINFOHEADER),
+                    ("bmiColors", wintypes.DWORD * 3),
+                ]
+
+            rect = RECT()
+            user32.GetWindowRect(window._hWnd, ctypes.byref(rect))
+            width = rect.right - rect.left
+            height = rect.bottom - rect.top
+            if width <= 0 or height <= 0:
+                return None
+
+            hwnd_dc = user32.GetWindowDC(window._hWnd)
+            mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+            bitmap = gdi32.CreateCompatibleBitmap(hwnd_dc, width, height)
+            gdi32.SelectObject(mem_dc, bitmap)
+            result = user32.PrintWindow(window._hWnd, mem_dc, self.background_capture_flags)
+            if result != 1:
+                gdi32.DeleteObject(bitmap)
+                gdi32.DeleteDC(mem_dc)
+                user32.ReleaseDC(window._hWnd, hwnd_dc)
+                return None
+
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = width
+            bmi.bmiHeader.biHeight = -height
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0
+
+            buffer = ctypes.create_string_buffer(width * height * 4)
+            gdi32.GetDIBits(mem_dc, bitmap, 0, height, buffer, ctypes.byref(bmi), 0)
+            image = np.frombuffer(buffer, dtype=np.uint8).reshape((height, width, 4))
+            image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+
+            gdi32.DeleteObject(bitmap)
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(window._hWnd, hwnd_dc)
+
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            if float(np.mean(gray)) < 10:
+                return None
+            return image
+        except Exception as e:
+            print(f"后台窗口抓图失败，回退前台截图: {e}")
+            return None
+
+    def prompt_before_takeover(self, predicted_score):
+        message = (
+            f"检测到高分局，预测分数 {predicted_score}。\n"
+            "请不要移动鼠标，并将小游戏窗口保持可见（可被遮挡，但不要最小化）。\n"
+            "点击确定后开始接管鼠标执行策略。"
+        )
+        print(f"\a\n{message}")
+        try:
+            import pyautogui
+            pyautogui.alert(text=message, title='开局托儿所提示', button='开始执行')
+        except Exception as e:
+            print(f"提示弹窗失败，请在终端确认后回车继续: {e}")
+            input('准备好后按回车开始执行...')
+
+    def _record_gameplay_loop(self):
+        frame_interval = 1.0 / float(self.record_fps)
+        while self.recording and self.record_writer is not None:
+            loop_start = time.time()
+            try:
+                screenshot = pyautogui.screenshot(region=(self.anchor[0], self.anchor[1],
+                                                          self.owidth, self.oheight))
+                frame = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
+                self.record_writer.write(frame)
+            except Exception as e:
+                print(f"录屏过程中断: {e}")
+                self.recording = False
+                break
+
+            elapsed = time.time() - loop_start
+            sleep_time = frame_interval - elapsed
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+    def start_recording_gameplay(self):
+        if self.recording:
+            return
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        self.record_path = f'record_{int(time.time())}.mp4'
+        self.record_writer = cv2.VideoWriter(self.record_path, fourcc, self.record_fps, (self.owidth, self.oheight))
+        if not self.record_writer.isOpened():
+            self.record_writer = None
+            self.record_path = None
+            print('录屏初始化失败，跳过录屏。')
+            return
+
+        self.recording = True
+        self.record_thread = threading.Thread(target=self._record_gameplay_loop, daemon=True)
+        self.record_thread.start()
+        print(f'\t开始录屏: {self.record_path}')
+
+    def stop_recording_gameplay(self):
+        if not self.recording and self.record_writer is None:
+            return
+        self.recording = False
+        if self.record_thread is not None:
+            self.record_thread.join(timeout=2)
+            self.record_thread = None
+        if self.record_writer is not None:
+            self.record_writer.release()
+            self.record_writer = None
+        if self.record_path is not None:
+            print(f'\t录屏已保存: {self.record_path}')
+            self.record_path = None
         
     def record(self, x):
         with open('历史分数.txt', 'a') as file:
@@ -539,6 +724,7 @@ class eliminater:
                 
                 self.matrix = np.array(matrix_data).astype(int)
                 assert self.matrix.shape == (16,10)
+                print(f'\t本局方块数值总和:{int(np.sum(self.matrix))}')
 
                 with open('shot.txt', 'w') as file:
                     file.write(str(self.matrix))
@@ -564,15 +750,28 @@ class eliminater:
         
     def activate(self):
         if self.terminate: return
+        # Windows 下优先用原生窗口激活，避免双击标题栏触发窗口状态切换。
+        if sys.platform[:3] == 'win':
+            try:
+                import pygetwindow as gw
+                windows = gw.getWindowsWithTitle("开局托儿所")
+                if windows:
+                    window = windows[0]
+                    self.window = window
+                    if window.isMinimized:
+                        window.restore()
+                        time.sleep(0.2)
+                    if not window.isActive:
+                        window.activate()
+                        time.sleep(0.2)
+                    return
+            except Exception as e:
+                print(f"原生窗口激活失败，回退到鼠标点击激活: {e}")
+
         pos = self.shift2pos(225,25)
 
         if self._check_user_mouse_interrupt(): return
         pyautogui.click(pos[0], pos[1])
-        if self.action_mode_active: self.last_mouse_position_set_by_script = pyautogui.position()
-        if self.terminate: return 
-
-        if self._check_user_mouse_interrupt(): return
-        pyautogui.click(pos[0], pos[1]) 
         if self.action_mode_active: self.last_mouse_position_set_by_script = pyautogui.position()
         
     def run_strategy(self, strategy, action=False):
@@ -618,6 +817,16 @@ class eliminater:
         elif strategy[0] == 4: # 高效策略：贪心面积消除
             if strategy[1] == 1: 
                 self.cal_smart(action=action)
+        elif strategy[0] == 5:
+            mode = self.greedy_rect_modes.get(strategy[1])
+            if mode is not None:
+                self.run_greedy_rect_strategy(mode, action=action)
+        elif strategy[0] == 6:
+            if strategy[1] == 1:
+                self.run_root_lookahead_strategy(action=action)
+        elif strategy[0] == 7:
+            if strategy[1] == 1:
+                self.run_beam_search_strategy(action=action)
         
     def run(self, once=False):
         self.thd = int(input('请输入分数阈值（低于该值将自动放弃重开）：'))
@@ -633,54 +842,34 @@ class eliminater:
                 continue
             self.runtime += 1
             print('\t识别完毕，执行策略……')
-            go = [0,1]
-            self.run_strategy([0,1])
-            if self.terminate: return
-            self.record([0,1])
-            maxscore = self.score
-            print(f'\t策略1分数:{self.score}')
+            go = self.evaluation_strategies[0][0]
+            maxscore = -1
+            lookahead_score = None
+            for strategy, label in self.evaluation_strategies:
+                self.run_strategy(strategy)
+                if self.terminate:
+                    return
+                self.record(strategy)
+                if self.score > maxscore:
+                    maxscore = self.score
+                    go = strategy
+                if strategy == [6,1]:
+                    lookahead_score = self.score
+                print(f'\t{label}分数:{self.score}')
 
-            self.run_strategy([0,2])
-            if self.terminate: return
-            self.record([0,2])
-            if self.score > maxscore: maxscore = self.score; go = [0,2]
-            print(f'\t策略2分数:{self.score}')
-
-            self.run_strategy([1,1])
-            if self.terminate: return
-            self.record([1,1])
-            if self.score > maxscore: maxscore = self.score; go = [1,1]
-            print(f'\t策略3分数:{self.score}')
-
-            self.run_strategy([1,2])
-            if self.terminate: return
-            self.record([1,2])
-            if self.score > maxscore: maxscore = self.score; go = [1,2]
-            print(f'\t策略4分数:{self.score}')
-
-            self.run_strategy([2,1])
-            if self.terminate: return
-            self.record([2,1])
-            if self.score > maxscore: maxscore = self.score; go = [2,1]
-            print(f'\t策略5分数:{self.score}')
-
-            self.run_strategy([2,2])
-            if self.terminate: return
-            self.record([2,2])
-            if self.score > maxscore: maxscore = self.score; go = [2,2]
-            print(f'\t策略6分数:{self.score}')
-
-            self.run_strategy([3,1]) 
-            if self.terminate: return
-            self.record([3,1])
-            if self.score > maxscore: maxscore = self.score; go = [3,1]
-            print(f'\t策略7分数:{self.score}')
-            
-            self.run_strategy([4,1]) 
-            if self.terminate: return
-            self.record([4,1])
-            if self.score > maxscore: maxscore = self.score; go = [4,1]
-            print(f'\t策略8(高效综合)分数:{self.score}')
+            if lookahead_score is not None and lookahead_score >= self.beam_trigger_score:
+                strategy = [7,1]
+                label = f'策略10(束搜索, 触发阈值{self.beam_trigger_score})'
+                self.run_strategy(strategy)
+                if self.terminate:
+                    return
+                self.record(strategy)
+                if self.score > maxscore:
+                    maxscore = self.score
+                    go = strategy
+                print(f'\t{label}分数:{self.score}')
+            else:
+                print(f'\t跳过策略10(束搜索)，策略9分数 {lookahead_score} < 触发阈值 {self.beam_trigger_score}')
             
             self.record([0,0])
             self.trys = 0 
@@ -701,15 +890,20 @@ class eliminater:
                     print("重启操作被用户中止。")
             else:
                 print('\t执行最优策略', go)
+                self.prompt_before_takeover(maxscore)
                 self.activate() 
                 if self.terminate:
                     print("激活操作被用户中止。")
                 else:
-                    self.run_strategy(go, action=True) 
-                    if self.terminate:
-                        print("最优策略执行被用户中止。")
-                    else:
-                        self.capture_window(record=True)
+                    self.start_recording_gameplay()
+                    try:
+                        self.run_strategy(go, action=True) 
+                        if self.terminate:
+                            print("最优策略执行被用户中止。")
+                        else:
+                            self.capture_window(record=True)
+                    finally:
+                        self.stop_recording_gameplay()
                 
                 if once:
                     stop = True
@@ -849,7 +1043,176 @@ class eliminater:
 
         if executed_any:
             self.cal_smart(End=False, action=action)
-                
+
+    def _collect_sum10_moves(self, matrix):
+        moves = []
+        rows, cols = matrix.shape
+        for x1 in range(rows):
+            col_sum = np.zeros(cols, dtype=np.int16)
+            occ_sum = np.zeros(cols, dtype=np.int16)
+            for x2 in range(x1, rows):
+                row = matrix[x2]
+                col_sum += row
+                occ_sum += (row != 0)
+                height = x2 - x1 + 1
+                for y1 in range(cols):
+                    total = 0
+                    gain = 0
+                    for y2 in range(y1, cols):
+                        total += int(col_sum[y2])
+                        gain += int(occ_sum[y2])
+                        if total == 10 and gain > 0:
+                            width = y2 - y1 + 1
+                            area = height * width
+                            zeros = area - gain
+                            moves.append((gain, zeros, height, width, area, x1, x2 + 1, y1, y2 + 1))
+                        elif total > 10:
+                            break
+        return moves
+
+    def _sort_moves_by_mode(self, moves, mode):
+        if mode == 'fewest_horiz':
+            moves.sort(key=lambda m: (m[0], m[2], -m[3], m[4], m[1], m[5], m[7]))
+        elif mode == 'fewest_vert':
+            moves.sort(key=lambda m: (m[0], -m[2], m[3], m[4], m[1], m[5], m[7]))
+        elif mode == 'fewest_area':
+            moves.sort(key=lambda m: (m[0], m[4], m[2], -m[3], m[1], m[5], m[7]))
+        else:
+            raise ValueError(f'Unknown move sort mode: {mode}')
+        return moves
+
+    def _get_candidate_moves(self, matrix, top_k):
+        candidates = []
+        seen = set()
+        base_moves = self._collect_sum10_moves(matrix)
+        if not base_moves:
+            return []
+        for mode in self.greedy_rect_modes.values():
+            ordered = self._sort_moves_by_mode(base_moves.copy(), mode)
+            for move in ordered[:top_k]:
+                key = move[5:9]
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(move)
+        candidates.sort(key=lambda m: (m[0], -m[4], -m[1], m[5], m[7]), reverse=True)
+        return candidates
+
+    def _apply_move_to_matrix(self, matrix, move):
+        _, _, _, _, _, x1, x2, y1, y2 = move
+        matrix[x1:x2, y1:y2] = 0
+        return matrix
+
+    def _score_matrix(self, matrix):
+        return 160 - int(np.count_nonzero(matrix))
+
+    def _simulate_greedy_rect_path(self, matrix, mode):
+        work = matrix.copy()
+        path = []
+        while True:
+            moves = self._collect_sum10_moves(work)
+            if not moves:
+                return self._score_matrix(work), path
+            move = self._sort_moves_by_mode(moves, mode)[0]
+            path.append(move)
+            self._apply_move_to_matrix(work, move)
+
+    def _simulate_root_lookahead_path(self, matrix):
+        best_score = -1
+        best_path = []
+        for mode in self.greedy_rect_modes.values():
+            score, path = self._simulate_greedy_rect_path(matrix, mode)
+            if score > best_score:
+                best_score = score
+                best_path = path
+
+        root_candidates = []
+        seen = set()
+        for mode in self.greedy_rect_modes.values():
+            moves = self._collect_sum10_moves(matrix)
+            self._sort_moves_by_mode(moves, mode)
+            for move in moves[:self.lookahead_top_k]:
+                key = move[5:9]
+                if key in seen:
+                    continue
+                seen.add(key)
+                root_candidates.append(move)
+
+        for move in root_candidates:
+            next_matrix = matrix.copy()
+            self._apply_move_to_matrix(next_matrix, move)
+            for mode in self.greedy_rect_modes.values():
+                score, path = self._simulate_greedy_rect_path(next_matrix, mode)
+                if score > best_score:
+                    best_score = score
+                    best_path = [move] + path
+
+        return best_score, best_path
+
+    def _simulate_beam_search_path(self, matrix):
+        best_score, best_path = self._simulate_root_lookahead_path(matrix)
+        initial_states = []
+        for move in self._get_candidate_moves(matrix, self.beam_root_top_k):
+            next_matrix = matrix.copy()
+            self._apply_move_to_matrix(next_matrix, move)
+            rollout_score, rollout_path = self._simulate_root_lookahead_path(next_matrix)
+            state_path = [move]
+            if rollout_score > best_score:
+                best_score = rollout_score
+                best_path = state_path + rollout_path
+            initial_states.append((rollout_score, self._score_matrix(next_matrix), next_matrix, state_path))
+
+        initial_states.sort(key=lambda x: (-x[0], -x[1]))
+        beam = initial_states[:self.beam_width]
+        seen = {board.tobytes(): score for _, score, board, _ in beam}
+
+        for _ in range(1, self.beam_depth_limit):
+            next_states = []
+            for _, _, board, path in beam:
+                for move in self._get_candidate_moves(board, self.beam_child_top_k):
+                    next_matrix = board.copy()
+                    self._apply_move_to_matrix(next_matrix, move)
+                    next_score = self._score_matrix(next_matrix)
+                    key = next_matrix.tobytes()
+                    if seen.get(key, -1) >= next_score:
+                        continue
+                    seen[key] = next_score
+                    rollout_score, rollout_path = self._simulate_root_lookahead_path(next_matrix)
+                    full_path = path + [move]
+                    if rollout_score > best_score:
+                        best_score = rollout_score
+                        best_path = full_path + rollout_path
+                    next_states.append((rollout_score, next_score, next_matrix, full_path))
+            next_states.sort(key=lambda x: (-x[0], -x[1]))
+            beam = next_states[:self.beam_width]
+            if not beam:
+                break
+
+        return best_score, best_path
+
+    def _execute_move_path(self, path, action=False):
+        for move in path:
+            if self.terminate:
+                return
+            _, _, _, _, _, x1, x2, y1, y2 = move
+            if action:
+                self.action(x1, x2, y1, y2)
+                if self.terminate:
+                    return
+            self.cal_matrix[x1:x2, y1:y2] = 0
+
+    def run_greedy_rect_strategy(self, mode, action=False):
+        _, path = self._simulate_greedy_rect_path(self.cal_matrix, mode)
+        self._execute_move_path(path, action=action)
+
+    def run_root_lookahead_strategy(self, action=False):
+        _, path = self._simulate_root_lookahead_path(self.cal_matrix)
+        self._execute_move_path(path, action=action)
+
+    def run_beam_search_strategy(self, action=False):
+        _, path = self._simulate_beam_search_path(self.cal_matrix)
+        self._execute_move_path(path, action=action)
+                 
 if __name__ == '__main__':
     runner = eliminater()
     runner.run(once=True)
